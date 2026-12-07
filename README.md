@@ -11,3 +11,4 @@
 1. 在仓库 `Settings -> Secrets and variables -> Actions` 或云端环境变量中设置 `BOT_TOKEN`。
 2. 在 GitHub Actions 中手动触发一次 **Crawl Public TG Channels** 生成初始 `data/tg_search.db`。
 3. 部署 `Dockerfile` 或运行 `python bot.py` 启动 Bot 服务。
+
