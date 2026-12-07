@@ -1,10 +1,15 @@
+import asyncio
 import html
 import math
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
+import httpx
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from telegram import (
     InlineKeyboardButton,
@@ -30,9 +35,21 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 DB_PATH = os.getenv("DB_PATH", "data/tg_search.db")
 PAGE_SIZE = int(os.getenv("PAGE_SIZE", "6"))
 
-# 支持单个 ID 或英文逗号分隔的多个 ID（未配置则默认不限制）
 _raw_allowed = os.getenv("ALLOWED_USER_ID", "").strip()
 ALLOWED_USER_IDS = {uid.strip() for uid in _raw_allowed.split(",") if uid.strip()}
+
+TME_LINK_RE = re.compile(r"(?:https?://)?t\.me/(?:s/)?([A-Za-z0-9_]{4,32})", re.I)
+RESERVED_USERNAMES = {
+    "s", "joinchat", "addstickers", "addtheme", "proxy", "socks",
+    "share", "iv", "login", "setlanguage", "boost", "giftcode", "c"
+}
+WEB_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
 
 
 def is_authorized(update: Update) -> bool:
@@ -46,6 +63,23 @@ def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def normalize_username(raw: str) -> str | None:
+    u = raw.strip().lstrip("@").lower()
+    if not re.fullmatch(r"[a-z0-9_]{4,32}", u) or u in RESERVED_USERNAMES:
+        return None
+    return u
+
+
+def parse_subscribers(text: str) -> int:
+    if not text:
+        return 0
+    m = re.search(r"([\d\s,]+)\s*(?:subscribers|members|位订阅者|名成员)", text, re.I)
+    if not m:
+        return 0
+    digits = re.sub(r"[^\d]", "", m.group(1))
+    return int(digits) if digits else 0
 
 
 def build_fts_query(raw_query: str) -> str:
@@ -78,7 +112,6 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
     offset = max(0, (page - 1) * page_size)
     conn = get_conn()
     try:
-        # 1. 优先使用 FTS5 全文检索
         if fts_expr:
             try:
                 count_sql = """
@@ -98,8 +131,7 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
                             e.bio,
                             e.subscribers,
                             e.last_active_ts,
-                            e.rank_score,
-                            bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) AS bm25_val
+                            e.rank_score
                         FROM entities_fts
                         JOIN entities e ON e.rowid = entities_fts.rowid
                         WHERE entities_fts MATCH ?
@@ -112,7 +144,6 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
             except sqlite3.OperationalError:
                 pass
 
-        # 2. 中文短词/无空格词兜底：同时模糊匹配用户名、标题、简介与近期消息正文
         like_pat = f"%{raw_query}%"
         like_count_sql = """
             SELECT COUNT(*) AS cnt
@@ -155,7 +186,143 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
         conn.close()
 
 
-def render_page_message(query: str, items: list[dict], page: int, total: int) -> tuple[str, InlineKeyboardMarkup | None]:
+async def fetch_card_async(client: httpx.AsyncClient, username: str) -> dict | None:
+    url = f"https://t.me/{username}"
+    try:
+        resp = await client.get(url, follow_redirects=True)
+        if resp.status_code != 200 or "tgme_page_title" not in resp.text:
+            return None
+    except httpx.HTTPError:
+        return None
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    title_el = soup.select_one(".tgme_page_title")
+    bio_el = soup.select_one(".tgme_page_description")
+    extra_el = soup.select_one(".tgme_page_extra")
+
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+    if not title:
+        return None
+    bio = bio_el.get_text(" ", strip=True) if bio_el else ""
+    extra = extra_el.get_text(" ", strip=True) if extra_el else ""
+    subscribers = parse_subscribers(extra)
+
+    if subscribers == 0 and not any(k in extra.lower() for k in ("subscriber", "member", "订阅", "成员")):
+        return None
+
+    return {
+        "username": username,
+        "entity_type": "group" if "member" in extra.lower() or "成员" in extra else "channel",
+        "title": title[:120],
+        "bio": bio[:500],
+        "subscribers": subscribers,
+        "last_active_ts": 0,
+        "rank_score": round(math.log1p(max(0, subscribers)) * 1.2, 4),
+    }
+
+
+def save_discovered_entities(items: list[dict], keyword: str) -> None:
+    if not items:
+        return
+    now_ts = int(time.time())
+    conn = get_conn()
+    try:
+        for item in items:
+            conn.execute(
+                """
+                INSERT INTO entities (
+                    username, entity_type, title, bio, sample_posts,
+                    subscribers, last_active_ts, spam_score, rank_score, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                    title = excluded.title,
+                    bio = CASE WHEN excluded.bio != '' THEN excluded.bio ELSE entities.bio END,
+                    subscribers = CASE WHEN excluded.subscribers > 0 THEN excluded.subscribers ELSE entities.subscribers END,
+                    sample_posts = CASE
+                        WHEN entities.sample_posts LIKE '%' || ? || '%' THEN entities.sample_posts
+                        WHEN entities.sample_posts = '' THEN ?
+                        ELSE entities.sample_posts || ' | ' || ?
+                    END,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item["username"],
+                    item["entity_type"],
+                    item["title"],
+                    item["bio"],
+                    keyword,
+                    item["subscribers"],
+                    0,
+                    item["rank_score"],
+                    now_ts,
+                    keyword,
+                    keyword,
+                    keyword,
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
+    """当本地词库无结果时，通过 DuckDuckGo + Bing 反查 site:t.me 公开频道并入库"""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def collect_from_text(text: str) -> None:
+        decoded = unquote(text)
+        for m in TME_LINK_RE.findall(decoded):
+            nu = normalize_username(m)
+            if nu and nu not in seen:
+                seen.add(nu)
+                candidates.append(nu)
+
+    async with httpx.AsyncClient(headers=WEB_HEADERS, timeout=10.0) as client:
+        # 1. DuckDuckGo HTML 反查
+        try:
+            ddg_resp = await client.post(
+                "https://html.duckduckgo.com/html/",
+                data={"q": f"site:t.me {keyword}"},
+                follow_redirects=True,
+            )
+            if ddg_resp.status_code == 200:
+                collect_from_text(ddg_resp.text)
+        except httpx.HTTPError:
+            pass
+
+        # 2. 如果结果不足，补充 Bing 反查
+        if len(candidates) < max_results:
+            try:
+                bing_resp = await client.get(
+                    "https://www.bing.com/search",
+                    params={"q": f"site:t.me {keyword}"},
+                    follow_redirects=True,
+                )
+                if bing_resp.status_code == 200:
+                    collect_from_text(bing_resp.text)
+            except httpx.HTTPError:
+                pass
+
+        if not candidates:
+            return []
+
+        # 并发抓取前 10 个候选频道的名片页
+        tasks = [fetch_card_async(client, u) for u in candidates[:10]]
+        fetched = await asyncio.gather(*tasks)
+
+    valid_items = [item for item in fetched if item]
+    valid_items.sort(key=lambda x: x["subscribers"], reverse=True)
+    valid_items = valid_items[:max_results]
+
+    if valid_items:
+        save_discovered_entities(valid_items, keyword)
+    return valid_items
+
+
+def render_page_message(
+    query: str, items: list[dict], page: int, total: int, from_web: bool = False
+) -> tuple[str, InlineKeyboardMarkup | None]:
     total_pages = max(1, math.ceil(total / PAGE_SIZE))
     if not items:
         return (
@@ -164,7 +331,8 @@ def render_page_message(query: str, items: list[dict], page: int, total: int) ->
             None,
         )
 
-    lines = [f"🔍 <b>{html.escape(query)}</b>（第 {page}/{total_pages} 页，共 {total} 条）\n"]
+    header_tag = "🌐 <b>联网反查</b> · " if from_web else "🔍 "
+    lines = [f"{header_tag}<b>{html.escape(query)}</b>（第 {page}/{total_pages} 页，共 {total} 条）\n"]
     start_idx = (page - 1) * PAGE_SIZE + 1
 
     for idx, item in enumerate(items, start=start_idx):
@@ -173,20 +341,23 @@ def render_page_message(query: str, items: list[dict], page: int, total: int) ->
         bio_short = html.escape((item["bio"] or "暂无简介")[:75])
         if len(item["bio"] or "") > 75:
             bio_short += "..."
+        subs = item.get("subscribers") or 0
+        subs_str = f"👥 {subs:,} 订阅 · " if subs > 0 else ""
         active_str = format_active_label(item["last_active_ts"])
         link = f"https://t.me/{username}"
 
         lines.append(
             f"{idx}. <a href=\"{link}\"><b>{title}</b></a> (@{username})\n"
             f"    <i>{bio_short}</i>\n"
-            f"    🕒 {active_str}"
+            f"    {subs_str}🕒 {active_str}"
         )
 
     buttons: list[InlineKeyboardButton] = []
-    if page > 1:
-        buttons.append(InlineKeyboardButton("⬅️ 上一页", callback_data=f"pg|{page - 1}|{query[:40]}"))
-    if page < total_pages:
-        buttons.append(InlineKeyboardButton("下一页 ➡️", callback_data=f"pg|{page + 1}|{query[:40]}"))
+    if not from_web:
+        if page > 1:
+            buttons.append(InlineKeyboardButton("⬅️ 上一页", callback_data=f"pg|{page - 1}|{query[:40]}"))
+        if page < total_pages:
+            buttons.append(InlineKeyboardButton("下一页 ➡️", callback_data=f"pg|{page + 1}|{query[:40]}"))
 
     markup = InlineKeyboardMarkup([buttons]) if buttons else None
     return "\n".join(lines), markup
@@ -197,7 +368,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "👋 <b>公开 Telegram 频道/群组搜索引擎</b>\n\n"
-        "• <b>私聊搜索</b>：直接发送关键词即可检索公开频道与群组\n"
+        "• <b>私聊搜索</b>：直接发送关键词，优先查本地库，未命中自动联网反查并入库\n"
         "• <b>内联搜索</b>：在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找\n"
         "• <b>词库统计</b>：发送 /stats 查看已收录总数与最新入库频道\n"
         "• <b>收录说明</b>：发送 /about 查看数据范围与隐私说明"
@@ -210,7 +381,7 @@ async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "ℹ️ <b>关于本搜索 Bot</b>\n\n"
-        "• <b>收录范围</b>：仅索引全网公开 Telegram 频道与群组的公开资料（名称、简介、部分公开动态及活跃度），用于快速检索与直达跳转。\n"
+        "• <b>收录范围</b>：索引全网公开 Telegram 频道与群组的公开资料，并在本地未命中时自动通过外部搜索引擎反查补全。\n"
         "• <b>隐私说明</b>：不抓取任何私密聊天、非公开群组或个人账号信息。\n"
         "• <b>使用方式</b>：私聊直接发关键词即可搜索，也可在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找。"
     )
@@ -249,8 +420,24 @@ async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     items, total = search_entities(query, page=1, page_size=PAGE_SIZE)
-    text, markup = render_page_message(query, items, page=1, total=total)
-    await update.message.reply_text(
+    if total > 0:
+        text, markup = render_page_message(query, items, page=1, total=total)
+        await update.message.reply_text(
+            text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
+        return
+
+    # 本地未命中，自动触发外部搜索引擎反查
+    wait_msg = await update.message.reply_text(
+        f"🌐 本地词库暂无 <b>{html.escape(query)}</b>，正在联网反查公开频道...",
+        parse_mode=ParseMode.HTML,
+    )
+    web_items = await external_web_search(query, max_results=PAGE_SIZE)
+    text, markup = render_page_message(query, web_items, page=1, total=len(web_items), from_web=True)
+    await wait_msg.edit_text(
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=markup,
