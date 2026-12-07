@@ -86,7 +86,7 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
                     FROM entities_fts
                     JOIN entities e ON e.rowid = entities_fts.rowid
                     WHERE entities_fts MATCH ?
-                      AND e.spam_score < 8.0
+                      AND e.spam_score < 15.0
                 """
                 total = conn.execute(count_sql, (fts_expr,)).fetchone()["cnt"]
                 if total > 0:
@@ -103,7 +103,7 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
                         FROM entities_fts
                         JOIN entities e ON e.rowid = entities_fts.rowid
                         WHERE entities_fts MATCH ?
-                          AND e.spam_score < 8.0
+                          AND e.spam_score < 15.0
                         ORDER BY (e.rank_score - bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) * 2.0) DESC
                         LIMIT ? OFFSET ?
                     """
@@ -112,19 +112,20 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
             except sqlite3.OperationalError:
                 pass
 
-        # 2. 中文短词/无空格词兜底：使用 LIKE 模糊匹配用户名、标题与简介
+        # 2. 中文短词/无空格词兜底：同时模糊匹配用户名、标题、简介与近期消息正文
         like_pat = f"%{raw_query}%"
         like_count_sql = """
             SELECT COUNT(*) AS cnt
             FROM entities e
-            WHERE e.spam_score < 8.0
+            WHERE e.spam_score < 15.0
               AND (
                   e.username LIKE ?
                   OR e.title LIKE ?
                   OR e.bio LIKE ?
+                  OR e.sample_posts LIKE ?
               )
         """
-        total = conn.execute(like_count_sql, (like_pat, like_pat, like_pat)).fetchone()["cnt"]
+        total = conn.execute(like_count_sql, (like_pat, like_pat, like_pat, like_pat)).fetchone()["cnt"]
         if total == 0:
             return [], 0
 
@@ -138,16 +139,17 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
                 e.last_active_ts,
                 e.rank_score
             FROM entities e
-            WHERE e.spam_score < 8.0
+            WHERE e.spam_score < 15.0
               AND (
                   e.username LIKE ?
                   OR e.title LIKE ?
                   OR e.bio LIKE ?
+                  OR e.sample_posts LIKE ?
               )
             ORDER BY e.rank_score DESC, e.last_active_ts DESC
             LIMIT ? OFFSET ?
         """
-        rows = conn.execute(like_sql, (like_pat, like_pat, like_pat, page_size, offset)).fetchall()
+        rows = conn.execute(like_sql, (like_pat, like_pat, like_pat, like_pat, page_size, offset)).fetchall()
         return [dict(r) for r in rows], total
     finally:
         conn.close()
