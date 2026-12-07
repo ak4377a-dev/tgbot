@@ -47,6 +47,16 @@ def normalize_username(raw: str) -> str | None:
     return u
 
 
+def parse_subscribers(text: str) -> int:
+    if not text:
+        return 0
+    m = re.search(r"([\d\s,]+)\s*(?:subscribers|members|位订阅者|名成员)", text, re.I)
+    if not m:
+        return 0
+    digits = re.sub(r"[^\d]", "", m.group(1))
+    return int(digits) if digits else 0
+
+
 def calc_spam_score(title: str, bio: str, posts_text: str) -> float:
     blob = f"{title} {bio} {posts_text}"
     score = 0.0
@@ -69,14 +79,58 @@ def calc_rank_score(subscribers: int, last_active_ts: int, spam_score: float, no
     return round(pop_score + freshness_score - spam_score, 4)
 
 
+def fetch_profile_card(client: httpx.Client, username: str) -> dict | None:
+    """当 t.me/s/ 预览被屏蔽时，兜底抓取 t.me/ 名片页的标题、简介与订阅数"""
+    url = f"https://t.me/{username}"
+    try:
+        resp = client.get(url, follow_redirects=True)
+        if resp.status_code != 200 or "tgme_page_title" not in resp.text:
+            return None
+    except httpx.HTTPError:
+        return None
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    title_el = soup.select_one(".tgme_page_title")
+    bio_el = soup.select_one(".tgme_page_description")
+    extra_el = soup.select_one(".tgme_page_extra")
+
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+    if not title:
+        return None
+    bio = bio_el.get_text(" ", strip=True) if bio_el else ""
+    extra = extra_el.get_text(" ", strip=True) if extra_el else ""
+    subscribers = parse_subscribers(extra)
+
+    # 跳过纯个人号（没有订阅者/成员字段）
+    if subscribers == 0 and not any(k in extra.lower() for k in ("subscriber", "member", "订阅", "成员")):
+        return None
+
+    discovered: set[str] = set()
+    for m in TME_LINK_RE.findall(bio):
+        nu = normalize_username(m)
+        if nu and nu != username:
+            discovered.add(nu)
+
+    return {
+        "username": username,
+        "entity_type": "group" if "member" in extra.lower() or "成员" in extra else "channel",
+        "title": title[:120],
+        "bio": bio[:500],
+        "sample_posts": "",
+        "subscribers": subscribers,
+        "last_active_ts": 0,
+        "discovered": sorted(discovered),
+    }
+
+
 def fetch_public_preview(client: httpx.Client, username: str) -> dict | None:
     url = f"https://t.me/s/{username}"
     try:
         resp = client.get(url, follow_redirects=True)
         if resp.status_code != 200 or "tgme_channel_info" not in resp.text:
-            return None
+            return fetch_profile_card(client, username)
     except httpx.HTTPError:
-        return None
+        return fetch_profile_card(client, username)
 
     soup = BeautifulSoup(resp.text, "html.parser")
     title_el = soup.select_one(".tgme_channel_info_header_title")
@@ -123,13 +177,14 @@ def fetch_public_preview(client: httpx.Client, username: str) -> dict | None:
         if nu and nu != username:
             discovered.add(nu)
 
-    sample_posts = " | ".join(messages[-8:])[:1500]
+    sample_posts = " | ".join(messages[-20:])[:4000]
     return {
         "username": username,
         "entity_type": "channel",
         "title": title[:120],
         "bio": bio[:500],
         "sample_posts": sample_posts,
+        "subscribers": 0,
         "last_active_ts": latest_ts,
         "discovered": sorted(discovered),
     }
@@ -138,7 +193,7 @@ def fetch_public_preview(client: httpx.Client, username: str) -> dict | None:
 def upsert_entity(conn: sqlite3.Connection, data: dict, now_ts: int) -> None:
     cur = conn.execute("SELECT subscribers FROM entities WHERE username = ?", (data["username"],))
     row = cur.fetchone()
-    subscribers = row[0] if row else 0
+    subscribers = data.get("subscribers") or (row[0] if row else 0)
 
     spam_score = calc_spam_score(data["title"], data["bio"], data["sample_posts"])
     rank_score = calc_rank_score(subscribers, data["last_active_ts"], spam_score, now_ts)
@@ -155,6 +210,10 @@ def upsert_entity(conn: sqlite3.Connection, data: dict, now_ts: int) -> None:
             sample_posts = CASE
                 WHEN excluded.sample_posts != '' THEN excluded.sample_posts
                 ELSE entities.sample_posts
+            END,
+            subscribers = CASE
+                WHEN excluded.subscribers > 0 THEN excluded.subscribers
+                ELSE entities.subscribers
             END,
             last_active_ts = CASE
                 WHEN excluded.last_active_ts > 0 THEN excluded.last_active_ts
@@ -182,77 +241,4 @@ def upsert_entity(conn: sqlite3.Connection, data: dict, now_ts: int) -> None:
 
 def load_existing_seeds(conn: sqlite3.Connection, limit: int = 30) -> list[str]:
     rows = conn.execute(
-        "SELECT username FROM entities ORDER BY updated_at ASC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    return [r[0] for r in rows]
-
-
-def crawl_from_seeds(seeds: list[str], max_items: int = 50, delay_sec: float = 1.2) -> None:
-    conn = sqlite3.connect(DB_PATH)
-    init_db(conn)
-
-    queue: deque[str] = deque()
-    seen: set[str] = set()
-
-    combined_seeds = list(seeds) + load_existing_seeds(conn, limit=30)
-    for s in combined_seeds:
-        nu = normalize_username(s)
-        if nu and nu not in seen:
-            seen.add(nu)
-            queue.append(nu)
-
-    processed = 0
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-        )
-    }
-
-    with httpx.Client(headers=headers, timeout=12.0) as client:
-        while queue and processed < max_items:
-            u = queue.popleft()
-            now_ts = int(time.time())
-            item = fetch_public_preview(client, u)
-            processed += 1
-
-            if item:
-                upsert_entity(conn, item, now_ts)
-                print(f"[{processed}/{max_items}] 已收录: @{u} | {item['title']} | 发现外链: {len(item['discovered'])}")
-                for nu in item["discovered"]:
-                    if nu not in seen:
-                        seen.add(nu)
-                        queue.append(nu)
-            else:
-                print(f"[{processed}/{max_items}] 跳过/无公开预览: @{u}")
-
-            time.sleep(delay_sec)
-
-    conn.close()
-
-
-def load_seeds(seeds_file: str | None, extra_seeds: list[str]) -> list[str]:
-    seeds: list[str] = list(extra_seeds)
-    if seeds_file and Path(seeds_file).exists():
-        with open(seeds_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    seeds.append(line)
-    return seeds or ["telegram", "durov"]
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="TG Public Channel Indexer")
-    parser.add_argument("--seeds-file", default="seeds.txt", help="种子频道列表文件路径")
-    parser.add_argument("--seed", action="append", default=[], help="额外传入的种子用户名或链接")
-    parser.add_argument("--max-items", type=int, default=50, help="单次最多抓取数量")
-    parser.add_argument("--delay", type=float, default=1.2, help="请求间隔秒数")
-    return parser.parse_args()
-
-
-if __name__ == "__main__":
-    args = parse_args()
-    all_seeds = load_seeds(args.seeds_file, args.seed)
-    crawl_from_seeds(all_seeds, max_items=args.max_items, delay_sec=args.delay)
+        "SELECT username
