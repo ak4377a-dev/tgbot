@@ -266,10 +266,10 @@ def save_discovered_entities(items: list[dict], keyword: str) -> None:
         conn.close()
 
 
-async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
-    """通过 Serper Google 搜索 API 反查 site:t.me 公开频道并自动入库"""
+async def external_web_search(keyword: str, max_results: int = 8) -> tuple[list[dict], str]:
+    """通过 Serper Google 搜索 API 反查 site:t.me 公开频道并自动入库，返回 (结果列表, 诊断信息)"""
     if not SERPER_API_KEY:
-        return []
+        return [], "未读取到环境变量 SERPER_API_KEY（当前为空）"
 
     candidates: list[str] = []
     seen: set[str] = set()
@@ -294,18 +294,26 @@ async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
                 },
                 json={"q": f"site:t.me {keyword}", "num": 20},
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                for item in data.get("organic", []):
-                    collect_from_text(item.get("link", ""))
-                    collect_from_text(item.get("snippet", ""))
-        except (httpx.HTTPError, ValueError):
-            return []
+        except Exception as e:
+            return [], f"请求 Serper 网络异常：{type(e).__name__}: {e}"
+
+        if resp.status_code != 200:
+            snippet = resp.text[:160].replace("\n", " ")
+            return [], f"Serper 返回 HTTP {resp.status_code}（Key长度={len(SERPER_API_KEY)}）：{snippet}"
+
+        try:
+            data = resp.json()
+        except Exception as e:
+            return [], f"Serper 响应解析失败：{e}"
+
+        organic = data.get("organic", [])
+        for item in organic:
+            collect_from_text(item.get("link", ""))
+            collect_from_text(item.get("snippet", ""))
 
         if not candidates:
-            return []
+            return [], f"Serper 请求成功（返回 {len(organic)} 条网页），但未提取到任何 t.me 频道链接"
 
-        # 并发抓取前 12 个候选频道的名片页
         tasks = [fetch_card_async(client, u) for u in candidates[:12]]
         fetched = await asyncio.gather(*tasks)
 
@@ -313,21 +321,31 @@ async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
     valid_items.sort(key=lambda x: x["subscribers"], reverse=True)
     valid_items = valid_items[:max_results]
 
-    if valid_items:
-        save_discovered_entities(valid_items, keyword)
-    return valid_items
+    if not valid_items:
+        sample_u = ", ".join(f"@{u}" for u in candidates[:3])
+        return [], f"提取到 {len(candidates)} 个候选（{sample_u} 等），但抓名片页均未通过校验"
+
+    save_discovered_entities(valid_items, keyword)
+    return valid_items, ""
 
 
 def render_page_message(
-    query: str, items: list[dict], page: int, total: int, from_web: bool = False
+    query: str,
+    items: list[dict],
+    page: int,
+    total: int,
+    from_web: bool = False,
+    debug_msg: str = "",
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     total_pages = max(1, math.ceil(total / PAGE_SIZE))
     if not items:
-        return (
+        base_msg = (
             f"未找到与 <b>{html.escape(query)}</b> 相关的公开频道或群组。\n"
-            "建议换个更短的关键词或发送 /stats 查看当前词库收录情况。",
-            None,
+            "建议换个更短的关键词或发送 /stats 查看当前词库收录情况。"
         )
+        if debug_msg:
+            base_msg += f"\n\n🛠 <b>反查诊断：</b><code>{html.escape(debug_msg)}</code>"
+        return base_msg, None
 
     header_tag = "🌐 <b>Google 反查</b> · " if from_web else "🔍 "
     lines = [f"{header_tag}<b>{html.escape(query)}</b>（第 {page}/{total_pages} 页，共 {total} 条）\n"]
@@ -398,7 +416,12 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     finally:
         conn.close()
 
-    lines = [f"📊 <b>当前词库统计</b>\n已收录公开频道/群组：<b>{total}</b> 个\n"]
+    key_status = f"已加载（长度 {len(SERPER_API_KEY)}）" if SERPER_API_KEY else "未加载（为空）"
+    lines = [
+        f"📊 <b>当前词库统计</b>\n"
+        f"已收录公开频道/群组：<b>{total}</b> 个\n"
+        f"🔑 Serper API Key：<code>{key_status}</code>\n"
+    ]
     if recent:
         lines.append("🆕 <b>最新入库的 10 个频道：</b>")
         for r in recent:
@@ -432,8 +455,10 @@ async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
         f"🌐 本地词库暂无 <b>{html.escape(query)}</b>，正在通过 Google 反查公开频道...",
         parse_mode=ParseMode.HTML,
     )
-    web_items = await external_web_search(query, max_results=PAGE_SIZE)
-    text, markup = render_page_message(query, web_items, page=1, total=len(web_items), from_web=True)
+    web_items, debug_msg = await external_web_search(query, max_results=PAGE_SIZE)
+    text, markup = render_page_message(
+        query, web_items, page=1, total=len(web_items), from_web=True, debug_msg=debug_msg
+    )
     await wait_msg.edit_text(
         text,
         parse_mode=ParseMode.HTML,
