@@ -38,6 +38,9 @@ jobs:
               dest_dir = Path(".") / rel_root
               dest_dir.mkdir(parents=True, exist_ok=True)
               for f in files:
+                  # 跳过工作流文件，避免触发 GitHub 权限拦截
+                  if rel_root == Path(".github/workflows") and f == "crawl.yml":
+                      continue
                   shutil.copy2(Path(root) / f, dest_dir / f)
 
           shutil.rmtree(tmp_dir)
