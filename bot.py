@@ -34,6 +34,7 @@ load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 DB_PATH = os.getenv("DB_PATH", "data/tg_search.db")
 PAGE_SIZE = int(os.getenv("PAGE_SIZE", "6"))
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
 
 _raw_allowed = os.getenv("ALLOWED_USER_ID", "").strip()
 ALLOWED_USER_IDS = {uid.strip() for uid in _raw_allowed.split(",") if uid.strip()}
@@ -266,11 +267,16 @@ def save_discovered_entities(items: list[dict], keyword: str) -> None:
 
 
 async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
-    """当本地词库无结果时，通过 DuckDuckGo + Bing 反查 site:t.me 公开频道并入库"""
+    """通过 Serper Google 搜索 API 反查 site:t.me 公开频道并自动入库"""
+    if not SERPER_API_KEY:
+        return []
+
     candidates: list[str] = []
     seen: set[str] = set()
 
     def collect_from_text(text: str) -> None:
+        if not text:
+            return
         decoded = unquote(text)
         for m in TME_LINK_RE.findall(decoded):
             nu = normalize_username(m)
@@ -278,37 +284,29 @@ async def external_web_search(keyword: str, max_results: int = 8) -> list[dict]:
                 seen.add(nu)
                 candidates.append(nu)
 
-    async with httpx.AsyncClient(headers=WEB_HEADERS, timeout=10.0) as client:
-        # 1. DuckDuckGo HTML 反查
+    async with httpx.AsyncClient(headers=WEB_HEADERS, timeout=12.0) as client:
         try:
-            ddg_resp = await client.post(
-                "https://html.duckduckgo.com/html/",
-                data={"q": f"site:t.me {keyword}"},
-                follow_redirects=True,
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={
+                    "X-API-KEY": SERPER_API_KEY,
+                    "Content-Type": "application/json",
+                },
+                json={"q": f"site:t.me {keyword}", "num": 20},
             )
-            if ddg_resp.status_code == 200:
-                collect_from_text(ddg_resp.text)
-        except httpx.HTTPError:
-            pass
-
-        # 2. 如果结果不足，补充 Bing 反查
-        if len(candidates) < max_results:
-            try:
-                bing_resp = await client.get(
-                    "https://www.bing.com/search",
-                    params={"q": f"site:t.me {keyword}"},
-                    follow_redirects=True,
-                )
-                if bing_resp.status_code == 200:
-                    collect_from_text(bing_resp.text)
-            except httpx.HTTPError:
-                pass
+            if resp.status_code == 200:
+                data = resp.json()
+                for item in data.get("organic", []):
+                    collect_from_text(item.get("link", ""))
+                    collect_from_text(item.get("snippet", ""))
+        except (httpx.HTTPError, ValueError):
+            return []
 
         if not candidates:
             return []
 
-        # 并发抓取前 10 个候选频道的名片页
-        tasks = [fetch_card_async(client, u) for u in candidates[:10]]
+        # 并发抓取前 12 个候选频道的名片页
+        tasks = [fetch_card_async(client, u) for u in candidates[:12]]
         fetched = await asyncio.gather(*tasks)
 
     valid_items = [item for item in fetched if item]
@@ -331,7 +329,7 @@ def render_page_message(
             None,
         )
 
-    header_tag = "🌐 <b>联网反查</b> · " if from_web else "🔍 "
+    header_tag = "🌐 <b>Google 反查</b> · " if from_web else "🔍 "
     lines = [f"{header_tag}<b>{html.escape(query)}</b>（第 {page}/{total_pages} 页，共 {total} 条）\n"]
     start_idx = (page - 1) * PAGE_SIZE + 1
 
@@ -368,7 +366,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "👋 <b>公开 Telegram 频道/群组搜索引擎</b>\n\n"
-        "• <b>私聊搜索</b>：直接发送关键词，优先查本地库，未命中自动联网反查并入库\n"
+        "• <b>私聊搜索</b>：直接发送关键词，优先查本地库，未命中自动调用 Google 反查并入库\n"
         "• <b>内联搜索</b>：在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找\n"
         "• <b>词库统计</b>：发送 /stats 查看已收录总数与最新入库频道\n"
         "• <b>收录说明</b>：发送 /about 查看数据范围与隐私说明"
@@ -381,7 +379,7 @@ async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "ℹ️ <b>关于本搜索 Bot</b>\n\n"
-        "• <b>收录范围</b>：索引全网公开 Telegram 频道与群组的公开资料，并在本地未命中时自动通过外部搜索引擎反查补全。\n"
+        "• <b>收录范围</b>：索引全网公开 Telegram 频道与群组的公开资料，并在本地未命中时自动通过 Google 反查补全。\n"
         "• <b>隐私说明</b>：不抓取任何私密聊天、非公开群组或个人账号信息。\n"
         "• <b>使用方式</b>：私聊直接发关键词即可搜索，也可在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找。"
     )
@@ -430,9 +428,8 @@ async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
         )
         return
 
-    # 本地未命中，自动触发外部搜索引擎反查
     wait_msg = await update.message.reply_text(
-        f"🌐 本地词库暂无 <b>{html.escape(query)}</b>，正在联网反查公开频道...",
+        f"🌐 本地词库暂无 <b>{html.escape(query)}</b>，正在通过 Google 反查公开频道...",
         parse_mode=ParseMode.HTML,
     )
     web_items = await external_web_search(query, max_results=PAGE_SIZE)
