@@ -1,0 +1,42 @@
+name: Crawl Public TG Channels
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      max_items:
+        description: '本次抓取数量上限'
+        required: false
+        default: '80'
+
+permissions:
+  contents: write
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run indexer
+        env:
+          DB_PATH: data/tg_search.db
+        run: python indexer.py --seeds-file seeds.txt --max-items "${{ github.event.inputs.max_items || '80' }}" --delay 1.2
+
+      - name: Commit updated SQLite index
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/tg_search.db
+          git diff --staged --quiet || git commit -m "chore: update public channel index"
+          git push
