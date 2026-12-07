@@ -267,7 +267,7 @@ def save_discovered_entities(items: list[dict], keyword: str) -> None:
 
 
 async def external_web_search(keyword: str, max_results: int = 8) -> tuple[list[dict], str]:
-    """通过 Serper Google 搜索 API 反查 site:t.me 公开频道并自动入库，返回 (结果列表, 诊断信息)"""
+    """通过 Serper Google 搜索 API 反查 t.me 公开频道并自动入库，返回 (结果列表, 诊断信息)"""
     if not SERPER_API_KEY:
         return [], "未读取到环境变量 SERPER_API_KEY（当前为空）"
 
@@ -292,7 +292,7 @@ async def external_web_search(keyword: str, max_results: int = 8) -> tuple[list[
                     "X-API-KEY": SERPER_API_KEY,
                     "Content-Type": "application/json",
                 },
-                json={"q": f"site:t.me {keyword}", "num": 20},
+                json={"q": f"t.me {keyword}", "hl": "zh-cn", "num": 20},
             )
         except Exception as e:
             return [], f"请求 Serper 网络异常：{type(e).__name__}: {e}"
@@ -399,157 +399,4 @@ async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "ℹ️ <b>关于本搜索 Bot</b>\n\n"
         "• <b>收录范围</b>：索引全网公开 Telegram 频道与群组的公开资料，并在本地未命中时自动通过 Google 反查补全。\n"
         "• <b>隐私说明</b>：不抓取任何私密聊天、非公开群组或个人账号信息。\n"
-        "• <b>使用方式</b>：私聊直接发关键词即可搜索，也可在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找。"
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
-
-
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        return
-    conn = get_conn()
-    try:
-        total = conn.execute("SELECT COUNT(*) AS cnt FROM entities").fetchone()["cnt"]
-        recent = conn.execute(
-            "SELECT username, title FROM entities ORDER BY rowid DESC LIMIT 10"
-        ).fetchall()
-    finally:
-        conn.close()
-
-    key_status = f"已加载（长度 {len(SERPER_API_KEY)}）" if SERPER_API_KEY else "未加载（为空）"
-    lines = [
-        f"📊 <b>当前词库统计</b>\n"
-        f"已收录公开频道/群组：<b>{total}</b> 个\n"
-        f"🔑 Serper API Key：<code>{key_status}</code>\n"
-    ]
-    if recent:
-        lines.append("🆕 <b>最新入库的 10 个频道：</b>")
-        for r in recent:
-            title = html.escape(r["title"] or r["username"])
-            uname = html.escape(r["username"])
-            lines.append(f"• {title} (@{uname})")
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
-
-
-async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        return
-    if not update.message or not update.message.text:
-        return
-    query = update.message.text.strip()
-    if query.startswith("/"):
-        return
-
-    items, total = search_entities(query, page=1, page_size=PAGE_SIZE)
-    if total > 0:
-        text, markup = render_page_message(query, items, page=1, total=total)
-        await update.message.reply_text(
-            text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=markup,
-            disable_web_page_preview=True,
-        )
-        return
-
-    wait_msg = await update.message.reply_text(
-        f"🌐 本地词库暂无 <b>{html.escape(query)}</b>，正在通过 Google 反查公开频道...",
-        parse_mode=ParseMode.HTML,
-    )
-    web_items, debug_msg = await external_web_search(query, max_results=PAGE_SIZE)
-    text, markup = render_page_message(
-        query, web_items, page=1, total=len(web_items), from_web=True, debug_msg=debug_msg
-    )
-    await wait_msg.edit_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=markup,
-        disable_web_page_preview=True,
-    )
-
-
-async def handle_pagination(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not is_authorized(update):
-        return
-    query_cb = update.callback_query
-    if not query_cb or not query_cb.data:
-        return
-    await query_cb.answer()
-
-    parts = query_cb.data.split("|", 2)
-    if len(parts) != 3 or parts[0] != "pg":
-        return
-
-    try:
-        page = int(parts[1])
-    except ValueError:
-        return
-    keyword = parts[2]
-
-    items, total = search_entities(keyword, page=page, page_size=PAGE_SIZE)
-    text, markup = render_page_message(keyword, items, page=page, total=total)
-    await query_cb.edit_message_text(
-        text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=markup,
-        disable_web_page_preview=True,
-    )
-
-
-async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    inline_q = update.inline_query
-    if not inline_q:
-        return
-    if not is_authorized(update):
-        await inline_q.answer([], cache_time=5, is_personal=True)
-        return
-
-    keyword = (inline_q.query or "").strip()
-    if not keyword:
-        await inline_q.answer([], cache_time=5)
-        return
-
-    items, _ = search_entities(keyword, page=1, page_size=10)
-    results = []
-    for i, item in enumerate(items):
-        title = item["title"] or item["username"]
-        username = item["username"]
-        link = f"https://t.me/{username}"
-        bio = (item["bio"] or "公开 Telegram 频道")[:100]
-        active_str = format_active_label(item["last_active_ts"])
-
-        msg_content = InputTextMessageContent(
-            message_text=(
-                f"📌 <b>{html.escape(title)}</b> (@{html.escape(username)})\n"
-                f"{html.escape(bio)}\n"
-                f"🔗 {link}"
-            ),
-            parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True,
-        )
-        results.append(
-            InlineQueryResultArticle(
-                id=f"{username}_{i}",
-                title=title,
-                description=f"@{username} · {active_str} · {bio}",
-                input_message_content=msg_content,
-            )
-        )
-
-    await inline_q.answer(results, cache_time=15, is_personal=True)
-
-
-def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("about", about_cmd))
-    app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(CallbackQueryHandler(handle_pagination, pattern=r"^pg\|"))
-    app.add_handler(InlineQueryHandler(handle_inline_query))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_search))
-
-    print("TG Search Bot 已启动...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()
+        "• <b>
