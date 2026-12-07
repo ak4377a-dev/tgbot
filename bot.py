@@ -30,6 +30,17 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 DB_PATH = os.getenv("DB_PATH", "data/tg_search.db")
 PAGE_SIZE = int(os.getenv("PAGE_SIZE", "6"))
 
+# 支持单个 ID 或英文逗号分隔的多个 ID（未配置则默认不限制）
+_raw_allowed = os.getenv("ALLOWED_USER_ID", "").strip()
+ALLOWED_USER_IDS = {uid.strip() for uid in _raw_allowed.split(",") if uid.strip()}
+
+
+def is_authorized(update: Update) -> bool:
+    if not ALLOWED_USER_IDS:
+        return True
+    user = update.effective_user
+    return bool(user and str(user.id) in ALLOWED_USER_IDS)
+
 
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
@@ -59,14 +70,65 @@ def format_active_label(ts: int) -> str:
 
 
 def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tuple[list[dict], int]:
-    fts_expr = build_fts_query(query)
-    if not fts_expr:
+    raw_query = query.strip()
+    if not raw_query:
         return [], 0
 
+    fts_expr = build_fts_query(raw_query)
     offset = max(0, (page - 1) * page_size)
     conn = get_conn()
     try:
-        sql = """
+        # 1. 优先使用 FTS5 全文检索
+        if fts_expr:
+            try:
+                count_sql = """
+                    SELECT COUNT(*) AS cnt
+                    FROM entities_fts
+                    JOIN entities e ON e.rowid = entities_fts.rowid
+                    WHERE entities_fts MATCH ?
+                      AND e.spam_score < 8.0
+                """
+                total = conn.execute(count_sql, (fts_expr,)).fetchone()["cnt"]
+                if total > 0:
+                    sql = """
+                        SELECT
+                            e.username,
+                            e.entity_type,
+                            e.title,
+                            e.bio,
+                            e.subscribers,
+                            e.last_active_ts,
+                            e.rank_score,
+                            bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) AS bm25_val
+                        FROM entities_fts
+                        JOIN entities e ON e.rowid = entities_fts.rowid
+                        WHERE entities_fts MATCH ?
+                          AND e.spam_score < 8.0
+                        ORDER BY (e.rank_score - bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) * 2.0) DESC
+                        LIMIT ? OFFSET ?
+                    """
+                    rows = conn.execute(sql, (fts_expr, page_size, offset)).fetchall()
+                    return [dict(r) for r in rows], total
+            except sqlite3.OperationalError:
+                pass
+
+        # 2. 中文短词/无空格词兜底：使用 LIKE 模糊匹配用户名、标题与简介
+        like_pat = f"%{raw_query}%"
+        like_count_sql = """
+            SELECT COUNT(*) AS cnt
+            FROM entities e
+            WHERE e.spam_score < 8.0
+              AND (
+                  e.username LIKE ?
+                  OR e.title LIKE ?
+                  OR e.bio LIKE ?
+              )
+        """
+        total = conn.execute(like_count_sql, (like_pat, like_pat, like_pat)).fetchone()["cnt"]
+        if total == 0:
+            return [], 0
+
+        like_sql = """
             SELECT
                 e.username,
                 e.entity_type,
@@ -74,25 +136,18 @@ def search_entities(query: str, page: int = 1, page_size: int = PAGE_SIZE) -> tu
                 e.bio,
                 e.subscribers,
                 e.last_active_ts,
-                e.rank_score,
-                bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) AS bm25_val
-            FROM entities_fts
-            JOIN entities e ON e.rowid = entities_fts.rowid
-            WHERE entities_fts MATCH ?
-              AND e.spam_score < 8.0
-            ORDER BY (e.rank_score - bm25(entities_fts, 4.0, 6.0, 2.5, 1.0) * 2.0) DESC
+                e.rank_score
+            FROM entities e
+            WHERE e.spam_score < 8.0
+              AND (
+                  e.username LIKE ?
+                  OR e.title LIKE ?
+                  OR e.bio LIKE ?
+              )
+            ORDER BY e.rank_score DESC, e.last_active_ts DESC
             LIMIT ? OFFSET ?
         """
-        rows = conn.execute(sql, (fts_expr, page_size, offset)).fetchall()
-
-        count_sql = """
-            SELECT COUNT(*) AS cnt
-            FROM entities_fts
-            JOIN entities e ON e.rowid = entities_fts.rowid
-            WHERE entities_fts MATCH ?
-              AND e.spam_score < 8.0
-        """
-        total = conn.execute(count_sql, (fts_expr,)).fetchone()["cnt"]
+        rows = conn.execute(like_sql, (like_pat, like_pat, like_pat, page_size, offset)).fetchall()
         return [dict(r) for r in rows], total
     finally:
         conn.close()
@@ -103,7 +158,7 @@ def render_page_message(query: str, items: list[dict], page: int, total: int) ->
     if not items:
         return (
             f"未找到与 <b>{html.escape(query)}</b> 相关的公开频道或群组。\n"
-            "建议换个更短的关键词或稍后再试。",
+            "建议换个更短的关键词或发送 /stats 查看当前词库收录情况。",
             None,
         )
 
@@ -136,16 +191,21 @@ def render_page_message(query: str, items: list[dict], page: int, total: int) ->
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
     text = (
         "👋 <b>公开 Telegram 频道/群组搜索引擎</b>\n\n"
         "• <b>私聊搜索</b>：直接发送关键词即可检索公开频道与群组\n"
         "• <b>内联搜索</b>：在任意聊天框输入 <code>@sosogaybot 关键词</code> 快速查找\n"
+        "• <b>词库统计</b>：发送 /stats 查看已收录总数与最新入库频道\n"
         "• <b>收录说明</b>：发送 /about 查看数据范围与隐私说明"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
     text = (
         "ℹ️ <b>关于本搜索 Bot</b>\n\n"
         "• <b>收录范围</b>：仅索引全网公开 Telegram 频道与群组的公开资料（名称、简介、部分公开动态及活跃度），用于快速检索与直达跳转。\n"
@@ -155,7 +215,31 @@ async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
+async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
+    conn = get_conn()
+    try:
+        total = conn.execute("SELECT COUNT(*) AS cnt FROM entities").fetchone()["cnt"]
+        recent = conn.execute(
+            "SELECT username, title FROM entities ORDER BY rowid DESC LIMIT 10"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    lines = [f"📊 <b>当前词库统计</b>\n已收录公开频道/群组：<b>{total}</b> 个\n"]
+    if recent:
+        lines.append("🆕 <b>最新入库的 10 个频道：</b>")
+        for r in recent:
+            title = html.escape(r["title"] or r["username"])
+            uname = html.escape(r["username"])
+            lines.append(f"• {title} (@{uname})")
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
     if not update.message or not update.message.text:
         return
     query = update.message.text.strip()
@@ -173,6 +257,8 @@ async def handle_text_search(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def handle_pagination(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update):
+        return
     query_cb = update.callback_query
     if not query_cb or not query_cb.data:
         return
@@ -202,6 +288,10 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
     inline_q = update.inline_query
     if not inline_q:
         return
+    if not is_authorized(update):
+        await inline_q.answer([], cache_time=5, is_personal=True)
+        return
+
     keyword = (inline_q.query or "").strip()
     if not keyword:
         await inline_q.answer([], cache_time=5)
@@ -234,13 +324,14 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
         )
 
-    await inline_q.answer(results, cache_time=15, is_personal=False)
+    await inline_q.answer(results, cache_time=15, is_personal=True)
 
 
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("about", about_cmd))
+    app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CallbackQueryHandler(handle_pagination, pattern=r"^pg\|"))
     app.add_handler(InlineQueryHandler(handle_inline_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_search))
