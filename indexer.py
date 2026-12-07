@@ -101,7 +101,6 @@ def fetch_profile_card(client: httpx.Client, username: str) -> dict | None:
     extra = extra_el.get_text(" ", strip=True) if extra_el else ""
     subscribers = parse_subscribers(extra)
 
-    # 跳过纯个人号（没有订阅者/成员字段）
     if subscribers == 0 and not any(k in extra.lower() for k in ("subscriber", "member", "订阅", "成员")):
         return None
 
@@ -240,8 +239,79 @@ def upsert_entity(conn: sqlite3.Connection, data: dict, now_ts: int) -> None:
 
 
 def load_existing_seeds(conn: sqlite3.Connection, limit: int = 30) -> list[str]:
-    rows = conn.execute(
-        "SELECT username FROM entities ORDER BY updated_at ASC LIMIT ?",
-        (limit,),
-    ).fetchall()
+    sql = "SELECT username FROM entities ORDER BY updated_at ASC LIMIT ?"
+    rows = conn.execute(sql, (limit,)).fetchall()
     return [r[0] for r in rows]
+
+
+def crawl_from_seeds(seeds: list[str], max_items: int = 50, delay_sec: float = 1.2) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    init_db(conn)
+
+    queue: deque[str] = deque()
+    seen: set[str] = set()
+
+    combined_seeds = list(seeds) + load_existing_seeds(conn, limit=30)
+    for s in combined_seeds:
+        nu = normalize_username(s)
+        if nu and nu not in seen:
+            seen.add(nu)
+            queue.append(nu)
+
+    processed = 0
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+
+    with httpx.Client(headers=headers, timeout=12.0) as client:
+        while queue and processed < max_items:
+            u = queue.popleft()
+            now_ts = int(time.time())
+            item = fetch_public_preview(client, u)
+            processed += 1
+
+            if item:
+                upsert_entity(conn, item, now_ts)
+                print(
+                    f"[{processed}/{max_items}] 已收录: @{u} | {item['title']} | 发现外链: {len(item['discovered'])}",
+                    flush=True,
+                )
+                for nu in item["discovered"]:
+                    if nu not in seen:
+                        seen.add(nu)
+                        queue.append(nu)
+            else:
+                print(f"[{processed}/{max_items}] 跳过/无公开信息: @{u}", flush=True)
+
+            time.sleep(delay_sec)
+
+    conn.close()
+
+
+def load_seeds(seeds_file: str | None, extra_seeds: list[str]) -> list[str]:
+    seeds: list[str] = list(extra_seeds)
+    if seeds_file and Path(seeds_file).exists():
+        with open(seeds_file, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    seeds.append(line)
+    return seeds or ["telegram", "durov"]
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="TG Public Channel Indexer")
+    parser.add_argument("--seeds-file", default="seeds.txt", help="种子频道列表文件路径")
+    parser.add_argument("--seed", action="append", default=[], help="额外传入的种子用户名或链接")
+    parser.add_argument("--max-items", type=int, default=50, help="单次最多抓取数量")
+    parser.add_argument("--delay", type=float, default=1.2, help="请求间隔秒数")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    all_seeds = load_seeds(args.seeds_file, args.seed)
+    crawl_from_seeds(all_seeds, max_items=args.max_items, delay_sec=args.delay)
