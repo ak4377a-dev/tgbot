@@ -241,4 +241,7 @@ def upsert_entity(conn: sqlite3.Connection, data: dict, now_ts: int) -> None:
 
 def load_existing_seeds(conn: sqlite3.Connection, limit: int = 30) -> list[str]:
     rows = conn.execute(
-        "SELECT username
+        "SELECT username FROM entities ORDER BY updated_at ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [r[0] for r in rows]
