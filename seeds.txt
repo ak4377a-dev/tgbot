@@ -1,8 +1,8 @@
-# 每行一个公开频道用户名、@username 或 t.me/username 链接
+# 每行一个公开频道用户名、@username 或 t.me/username
 telegram
 durov
-#xlgtv
-#onlybeeclub
-#_Rsjsjskj
-#gaynantongweiniang
-#gvjidi2
+xlgtv
+onlybeeclub
+Rsjsjskj
+gaynantongweiniang
+gvjidi2
